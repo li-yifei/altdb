@@ -127,9 +127,11 @@ fn read_adb_keys(path: &Path) -> Result<Option<String>> {
     Ok(Some(text))
 }
 
-/// Adds every valid, not yet known key line in `text`; returns how many.
-fn merge_adb_keys(hosts: &mut Vec<Host>, text: &str) -> usize {
-    let mut imported = 0;
+/// Adds every valid, not yet known key line in `text`.
+/// Returns (imported, skipped because the host limit was reached).
+fn merge_adb_keys(hosts: &mut Vec<Host>, text: &str) -> (usize, usize) {
+    let (mut imported, mut skipped) = (0, 0);
+    let mut over_limit = std::collections::BTreeSet::new();
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let Ok((fingerprint, name)) = crypto::host_key(line) else {
             continue;
@@ -138,7 +140,10 @@ fn merge_adb_keys(hosts: &mut Vec<Host>, text: &str) -> usize {
             continue;
         }
         if hosts.len() >= MAX_HOSTS {
-            break;
+            if over_limit.insert(fingerprint) {
+                skipped += 1;
+            }
+            continue;
         }
         hosts.push(Host {
             fingerprint,
@@ -149,7 +154,7 @@ fn merge_adb_keys(hosts: &mut Vec<Host>, text: &str) -> usize {
         });
         imported += 1;
     }
-    imported
+    (imported, skipped)
 }
 
 impl Store {
@@ -244,19 +249,22 @@ impl Store {
 
     /// Trusts keys the system adbd already trusts. Runs only on request so a
     /// revoked host is not re-imported behind the user's back.
-    pub fn import_system_hosts(&mut self) -> Result<usize> {
+    /// Returns (imported, skipped at the host limit).
+    pub fn import_system_hosts(&mut self) -> Result<(usize, usize)> {
         let mut hosts = self.hosts.clone();
-        let mut imported = 0;
+        let (mut imported, mut skipped) = (0, 0);
         for path in SYSTEM_ADB_KEYS {
             if let Some(text) = read_adb_keys(Path::new(path))? {
-                imported += merge_adb_keys(&mut hosts, &text);
+                let (i, s) = merge_adb_keys(&mut hosts, &text);
+                imported += i;
+                skipped += s;
             }
         }
         if imported > 0 {
             atomic(&self.path.join("hosts.json"), &hosts)?;
             self.hosts = hosts;
         }
-        Ok(imported)
+        Ok((imported, skipped))
     }
 
     pub fn revoke(&mut self, fp: &str) -> Result<()> {
@@ -352,10 +360,10 @@ mod tests {
         let (a, b) = (key(0xff), key(0xfd));
         let text = format!("{a} alice@laptop\n\nnot-a-key\n{b} bob@desk\n{a} dup\n");
         let mut hosts = vec![];
-        assert_eq!(merge_adb_keys(&mut hosts, &text), 2);
+        assert_eq!(merge_adb_keys(&mut hosts, &text), (2, 0));
         assert_eq!(hosts[0].public_key, a);
         assert_eq!(hosts[1].name, "bob@desk");
-        assert_eq!(merge_adb_keys(&mut hosts, &text), 0);
+        assert_eq!(merge_adb_keys(&mut hosts, &text), (0, 0));
 
         let mut full: Vec<Host> = (0..MAX_HOSTS)
             .map(|i| Host {
@@ -366,7 +374,8 @@ mod tests {
                 last_connected: None,
             })
             .collect();
-        assert_eq!(merge_adb_keys(&mut full, &text), 0);
+        // Both new keys are reported as skipped, not silently dropped.
+        assert_eq!(merge_adb_keys(&mut full, &text), (0, 2));
         assert_eq!(full.len(), MAX_HOSTS);
 
         let d = tempfile::tempdir().unwrap();

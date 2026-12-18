@@ -213,6 +213,8 @@ export const backendMessages: Record<string, string> = {
   'select at least one network interface': '请至少选择一个网卡',
   'Imported system ADB authorizations': '已导入系统 ADB 授权',
   'No new system ADB authorizations': '没有新的系统 ADB 授权',
+  'Some system ADB keys were skipped: paired host limit reached':
+    '部分系统 ADB 密钥未导入：已达到配对主机上限',
   'ADB key file exceeds limit': 'ADB 密钥文件过大',
   'Network changed; starting service': '网络已变化，正在启动服务',
   'Cannot bind port; check port availability and interface permissions':

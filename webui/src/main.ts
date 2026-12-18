@@ -326,8 +326,6 @@ function populate(config: Config) {
   get<HTMLInputElement>('mdns-enabled').checked = config.mdns_enabled;
   draftInterfaceMode = savedInterfaceMode(config);
   selectedInterfaces = new Set(draftInterfaceMode === 'selected' ? (config.interfaces ?? []) : []);
-  get<HTMLInputElement>('interface-name').value = '';
-  get('interface-name').classList.remove('invalid');
   get<HTMLInputElement>('private-pts').checked = config.private_pts;
   get<HTMLInputElement>('allow-adb-root').checked = config.allow_adb_root;
   syncSegmented();
@@ -955,6 +953,9 @@ get('import-system-hosts').addEventListener('click', () => {
 
 get('discard').addEventListener('click', () => {
   if (!current) return;
+  // Kept out of populate(): a status poll must not wipe a name being typed.
+  get<HTMLInputElement>('interface-name').value = '';
+  get('interface-name').classList.remove('invalid');
   populate(current.config);
   renderInterfaces(current);
   updateFormState();

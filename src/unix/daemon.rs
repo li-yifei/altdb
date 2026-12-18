@@ -311,7 +311,7 @@ impl Daemon {
             Control::ImportSystemHosts => {
                 // Explicit only: importing on every status poll would silently
                 // undo a revoke for any key the system adbd still trusts.
-                let imported = self.store.import_system_hosts()?;
+                let (imported, skipped) = self.store.import_system_hosts()?;
                 if imported > 0 && self.worker.is_some() {
                     self.send(
                         &Message::Hosts {
@@ -325,6 +325,9 @@ impl Daemon {
                 } else {
                     "No new system ADB authorizations"
                 });
+                if skipped > 0 {
+                    self.log("Some system ADB keys were skipped: paired host limit reached");
+                }
             }
             Control::Configure { config } => {
                 let previous = self.store.config.clone();
