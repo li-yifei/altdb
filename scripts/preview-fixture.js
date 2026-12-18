@@ -10,16 +10,18 @@ const fixture = {
         port_mode: 'random',
         fixed_port: 5555,
         mdns_enabled: true,
+        interface_mode: 'auto',
         interfaces: [],
         private_pts: false,
         allow_adb_root: false,
     },
     endpoints: ['192.168.31.24:37219'],
     interfaces: [
-        { name: 'wlan0', addresses: ['192.168.31.24'], wifi: true, lan: true },
-        { name: 'eth0', addresses: ['192.168.31.40'], wifi: false, lan: true },
-        { name: 'rmnet_data0', addresses: ['10.24.0.15'], wifi: false, lan: false },
-        { name: 'tun0', addresses: ['100.64.0.5'], wifi: false, lan: false },
+        { name: 'wlan0', addresses: ['192.168.31.24'], wifi: true, lan: true, auto: true },
+        { name: 'eth0', addresses: ['192.168.31.40'], wifi: false, lan: true, auto: true },
+        { name: 'tailscale0', addresses: ['100.95.0.7'], wifi: false, lan: false, auto: true },
+        { name: 'rmnet_data0', addresses: ['10.24.0.15'], wifi: false, lan: false, auto: false },
+        { name: 'tun0', addresses: ['100.64.0.5'], wifi: false, lan: false, auto: false },
     ],
     pairing: null,
     hosts: [
@@ -75,20 +77,32 @@ window.ksu = {
             fixture.state = request.config.enabled ? 'running' : 'disabled';
             fixture.reason = request.config.enabled ? '' : 'Disabled in settings';
             const selected = request.config.interfaces || [];
+            const mode = request.config.interface_mode || (selected.length ? 'selected' : 'auto');
+            const covers = (iface) =>
+                mode === 'all'
+                    ? true
+                    : mode === 'selected'
+                      ? selected.includes(iface.name)
+                      : iface.auto;
+            fixture.interfaces = fixture.interfaces.map((iface) => ({
+                ...iface,
+                selected: covers(iface),
+            }));
             fixture.endpoints = !request.config.enabled
                 ? []
                 : request.config.backend === 'vsock'
                   ? ['vsock:3:5555']
                   : fixture.interfaces
-                        .filter((iface) =>
-                            selected.length ? selected.includes(iface.name) : iface.wifi,
-                        )
+                        .filter(covers)
                         .flatMap((iface) =>
                             iface.addresses.map(
                                 (addr) =>
                                     `${addr}:${request.config.port_mode === 'fixed' ? request.config.fixed_port : 37219}`,
                             ),
                         );
+        }
+        if (request.op === 'import_system_hosts') {
+            /* Preview has no system keys; status is returned unchanged. */
         }
         if (request.op === 'revoke')
             fixture.hosts = fixture.hosts.filter((h) => h.fingerprint !== request.fingerprint);

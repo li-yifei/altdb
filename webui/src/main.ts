@@ -15,13 +15,17 @@ type InterfaceInfo = {
   addresses: string[];
   wifi: boolean;
   lan: boolean;
+  auto?: boolean;
+  selected?: boolean;
 };
+type InterfaceMode = 'auto' | 'all' | 'selected';
 type Config = {
   enabled: boolean;
   backend: 'tcp' | 'vsock';
   port_mode: 'random' | 'fixed';
   fixed_port: number;
   mdns_enabled: boolean;
+  interface_mode?: InterfaceMode;
   interfaces: string[];
   private_pts: boolean;
   allow_adb_root: boolean;
@@ -85,7 +89,7 @@ let logsAutoLoaded = false;
 let draftBackend: Config['backend'] = 'tcp';
 let draftPortMode: Config['port_mode'] = 'random';
 let selectedInterfaces = new Set<string>();
-let interfacesTouched = false;
+let draftInterfaceMode: InterfaceMode = 'auto';
 
 let hostSignature = '';
 let interfacesSignature = '';
@@ -234,10 +238,39 @@ function parsePort(): number | null {
   return Number.isInteger(value) && value >= 1024 && value <= 65535 ? value : null;
 }
 
+const INTERFACE_NAME = /^[A-Za-z0-9_-]{1,15}$/;
+
+// Upstream configs have no mode; a non-empty list there means "selected".
+function savedInterfaceMode(config: Config): InterfaceMode {
+  const mode = config.interface_mode ?? 'auto';
+  return mode === 'auto' && (config.interfaces ?? []).length > 0 ? 'selected' : mode;
+}
+
 function currentDraftInterfaces(): string[] {
-  return interfacesTouched
-    ? sortedUnique(selectedInterfaces)
-    : sortedUnique(current?.config.interfaces ?? []);
+  return draftInterfaceMode === 'selected' ? sortedUnique(selectedInterfaces) : [];
+}
+
+function coveredByMode(info: InterfaceInfo, mode: InterfaceMode): boolean {
+  if (mode === 'all') return true;
+  if (mode === 'auto') return info.auto ?? info.wifi;
+  return selectedInterfaces.has(info.name);
+}
+
+// Leaving auto/all for an explicit list starts from what is covered now.
+function enterSelectedMode() {
+  if (draftInterfaceMode === 'selected') return;
+  const mode = draftInterfaceMode;
+  selectedInterfaces = new Set(
+    (current?.interfaces ?? []).filter((i) => coveredByMode(i, mode)).map((i) => i.name),
+  );
+  draftInterfaceMode = 'selected';
+}
+
+function setInterfaceMode(mode: InterfaceMode) {
+  draftInterfaceMode = mode;
+  if (mode !== 'selected') selectedInterfaces = new Set();
+  if (current) renderInterfaces(current);
+  updateFormState();
 }
 
 function isDirty(): boolean {
@@ -250,7 +283,12 @@ function isDirty(): boolean {
     if (port !== saved.fixed_port) return true;
   }
   if (get<HTMLInputElement>('mdns-enabled').checked !== saved.mdns_enabled) return true;
-  if (!equalArrays(currentDraftInterfaces(), sortedUnique(saved.interfaces ?? []))) return true;
+  if (draftInterfaceMode !== savedInterfaceMode(saved)) return true;
+  if (
+    draftInterfaceMode === 'selected' &&
+    !equalArrays(currentDraftInterfaces(), sortedUnique(saved.interfaces ?? []))
+  )
+    return true;
   if (get<HTMLInputElement>('allow-adb-root').checked !== saved.allow_adb_root) return true;
   if (get<HTMLInputElement>('private-pts').checked !== saved.private_pts) return true;
   return false;
@@ -286,8 +324,10 @@ function populate(config: Config) {
   draftPortMode = config.port_mode;
   get<HTMLInputElement>('fixed-port').value = String(config.fixed_port);
   get<HTMLInputElement>('mdns-enabled').checked = config.mdns_enabled;
-  interfacesTouched = false;
-  selectedInterfaces = new Set(config.interfaces ?? []);
+  draftInterfaceMode = savedInterfaceMode(config);
+  selectedInterfaces = new Set(draftInterfaceMode === 'selected' ? (config.interfaces ?? []) : []);
+  get<HTMLInputElement>('interface-name').value = '';
+  get('interface-name').classList.remove('invalid');
   get<HTMLInputElement>('private-pts').checked = config.private_pts;
   get<HTMLInputElement>('allow-adb-root').checked = config.allow_adb_root;
   syncSegmented();
@@ -383,7 +423,6 @@ function renderPairDigits(code: string) {
 }
 
 function renderInterfaces(status: Status) {
-  const saved = status.config.interfaces ?? [];
   const active = status.interfaces ?? [];
   const byName = new Map(active.map((info) => [info.name, info]));
   const items: Array<{
@@ -391,40 +430,43 @@ function renderInterfaces(status: Status) {
     addresses: string[];
     wifi: boolean;
     lan: boolean;
+    auto: boolean;
     active: boolean;
   }> = active.map((info) => ({
     name: info.name,
     addresses: info.addresses,
     wifi: info.wifi,
     lan: info.lan,
+    auto: info.auto ?? info.wifi,
     active: true,
   }));
 
-  const offline = sortedUnique([...saved, ...(interfacesTouched ? selectedInterfaces : [])]).filter(
-    (name) => !byName.has(name),
-  );
-
+  const offline = sortedUnique(selectedInterfaces).filter((name) => !byName.has(name));
   for (const name of offline) {
-    items.push({ name, addresses: [], wifi: false, lan: false, active: false });
+    items.push({ name, addresses: [], wifi: false, lan: false, auto: false, active: false });
   }
 
-  const checkedFor = (item: { name: string; wifi: boolean }) =>
-    interfacesTouched
+  const checkedFor = (item: { name: string; wifi: boolean; auto: boolean; active: boolean }) =>
+    draftInterfaceMode === 'selected'
       ? selectedInterfaces.has(item.name)
-      : saved.length > 0
-        ? saved.includes(item.name)
-        : item.wifi;
+      : draftInterfaceMode === 'all'
+        ? item.active
+        : item.auto;
 
-  const selectedCount = interfacesTouched ? selectedInterfaces.size : saved.length;
   const modePill = get('interfaces-mode');
   modePill.textContent =
-    selectedCount === 0 ? t('interfaces_auto') : t('interfaces_selected', { count: selectedCount });
-  modePill.classList.toggle('accent', selectedCount > 0);
-  get('interfaces-reset').hidden = selectedCount === 0;
+    draftInterfaceMode === 'auto'
+      ? t('interfaces_auto')
+      : draftInterfaceMode === 'all'
+        ? t('interfaces_all_mode')
+        : t('interfaces_selected', { count: selectedInterfaces.size });
+  modePill.classList.toggle('accent', draftInterfaceMode !== 'auto');
+  get('interfaces-reset').hidden = draftInterfaceMode === 'auto';
+  get('interfaces-all').hidden = draftInterfaceMode === 'all';
 
   const signature = JSON.stringify([
     locale,
-    items.map((item) => [item.name, item.addresses, item.wifi, item.lan, item.active]),
+    items.map((item) => [item.name, item.addresses, item.wifi, item.lan, item.auto, item.active]),
   ]);
   const container = get('interfaces');
   if (signature === interfacesSignature) {
@@ -433,7 +475,12 @@ function renderInterfaces(status: Status) {
       if (!input) return;
       const name = input.dataset.interface || '';
       const info = byName.get(name);
-      const checked = checkedFor({ name, wifi: info?.wifi ?? false });
+      const checked = checkedFor({
+        name,
+        wifi: info?.wifi ?? false,
+        auto: info?.auto ?? info?.wifi ?? false,
+        active: Boolean(info),
+      });
       input.checked = checked;
       row.classList.toggle('selected', checked);
     });
@@ -475,6 +522,11 @@ function renderInterfaces(status: Status) {
       tag.className = 'pill info';
       tag.textContent = 'LAN';
       title.append(tag);
+    } else if (item.name.startsWith('tailscale')) {
+      const tag = document.createElement('span');
+      tag.className = 'pill info';
+      tag.textContent = 'Tailscale';
+      title.append(tag);
     }
 
     const addrs = document.createElement('span');
@@ -488,17 +540,11 @@ function renderInterfaces(status: Status) {
     input.dataset.interface = item.name;
     input.checked = checked;
     input.addEventListener('change', () => {
-      if (!interfacesTouched) {
-        const currentSaved = current?.config.interfaces ?? [];
-        selectedInterfaces = new Set(
-          currentSaved.length > 0
-            ? currentSaved
-            : (current?.interfaces ?? []).filter((iface) => iface.wifi).map((iface) => iface.name),
-        );
-        interfacesTouched = true;
-      }
+      enterSelectedMode();
       if (input.checked) selectedInterfaces.add(item.name);
       else selectedInterfaces.delete(item.name);
+      // An empty explicit list is invalid; fall back to auto like upstream.
+      if (selectedInterfaces.size === 0) draftInterfaceMode = 'auto';
       if (current) renderInterfaces(current);
       updateFormState();
     });
@@ -774,6 +820,9 @@ function localize() {
   document.querySelectorAll<HTMLElement>('[data-i18n-aria-label]').forEach((node) => {
     node.setAttribute('aria-label', t(node.dataset.i18nAriaLabel as MessageKey));
   });
+  document.querySelectorAll<HTMLInputElement>('[data-i18n-placeholder]').forEach((node) => {
+    node.placeholder = t(node.dataset.i18nPlaceholder as MessageKey);
+  });
   syncLanguageDropdown();
   if (current) render(current);
   else if (unavailable) {
@@ -871,11 +920,37 @@ get('mdns-enabled').addEventListener('change', updateFormState);
 get('allow-adb-root').addEventListener('change', updateFormState);
 get('private-pts').addEventListener('change', updateFormState);
 
-get('interfaces-reset').addEventListener('click', () => {
-  interfacesTouched = true;
-  selectedInterfaces = new Set();
+get('interfaces-reset').addEventListener('click', () => setInterfaceMode('auto'));
+get('interfaces-all').addEventListener('click', () => setInterfaceMode('all'));
+
+function addInterfaceByName() {
+  const input = get<HTMLInputElement>('interface-name');
+  const name = input.value.trim();
+  if (!INTERFACE_NAME.test(name)) {
+    input.classList.add('invalid');
+    showError('invalid_interface');
+    return;
+  }
+  input.classList.remove('invalid');
+  enterSelectedMode();
+  selectedInterfaces.add(name);
+  input.value = '';
   if (current) renderInterfaces(current);
   updateFormState();
+}
+
+get('add-interface').addEventListener('click', addInterfaceByName);
+get('interface-name').addEventListener('keydown', (event) => {
+  if (event.key !== 'Enter') return;
+  event.preventDefault(); // Do not submit the settings form.
+  addInterfaceByName();
+});
+get('interface-name').addEventListener('input', () => {
+  get('interface-name').classList.remove('invalid');
+});
+
+get('import-system-hosts').addEventListener('click', () => {
+  void action({ op: 'import_system_hosts' }, 'hosts_imported');
 });
 
 get('discard').addEventListener('click', () => {
@@ -915,6 +990,7 @@ get('settings').addEventListener('submit', (event) => {
     port_mode: draftPortMode,
     fixed_port: port,
     mdns_enabled: get<HTMLInputElement>('mdns-enabled').checked,
+    interface_mode: draftInterfaceMode,
     interfaces: currentDraftInterfaces(),
     private_pts: get<HTMLInputElement>('private-pts').checked,
     allow_adb_root: get<HTMLInputElement>('allow-adb-root').checked,

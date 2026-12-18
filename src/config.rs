@@ -35,6 +35,19 @@ pub enum PortMode {
     Fixed,
 }
 
+/// Which interfaces the TCP backend listens on.
+///
+/// `Auto` covers Wi-Fi, hotspot, wired Ethernet and Tailscale; `All` covers
+/// every non-loopback IPv4 interface; `Selected` covers exactly `interfaces`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InterfaceMode {
+    #[default]
+    Auto,
+    All,
+    Selected,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Config {
     pub enabled: bool,
@@ -44,6 +57,8 @@ pub struct Config {
     pub fixed_port: u16,
     #[serde(default = "default_mdns_enabled")]
     pub mdns_enabled: bool,
+    #[serde(default)]
+    pub interface_mode: InterfaceMode,
     #[serde(default)]
     pub interfaces: Vec<String>,
     #[serde(default)]
@@ -63,6 +78,7 @@ impl Default for Config {
             port_mode: PortMode::Random,
             fixed_port: 5555,
             mdns_enabled: true,
+            interface_mode: InterfaceMode::Auto,
             interfaces: vec![],
             private_pts: false,
             allow_adb_root: false,
@@ -78,6 +94,18 @@ impl Config {
     pub fn normalize(&mut self) {
         self.interfaces.sort();
         self.interfaces.dedup();
+        self.interface_mode = self.effective_interface_mode();
+        if self.interface_mode == InterfaceMode::All {
+            self.interfaces.clear();
+        }
+    }
+
+    /// Upstream configs carry no mode: a non-empty list there means "selected".
+    pub fn effective_interface_mode(&self) -> InterfaceMode {
+        match self.interface_mode {
+            InterfaceMode::Auto if !self.interfaces.is_empty() => InterfaceMode::Selected,
+            mode => mode,
+        }
     }
 
     fn interface_set(&self) -> BTreeSet<&str> {
@@ -89,7 +117,10 @@ impl Config {
             || self.enabled != previous.enabled
             || self.port() != previous.port()
             || self.mdns() != previous.mdns()
-            || (self.backend == Backend::Tcp && self.interface_set() != previous.interface_set())
+            || (self.backend == Backend::Tcp
+                && (self.effective_interface_mode() != previous.effective_interface_mode()
+                    || (self.effective_interface_mode() == InterfaceMode::Selected
+                        && self.interface_set() != previous.interface_set())))
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -102,6 +133,12 @@ impl Config {
         );
         for name in &self.interfaces {
             ensure!(valid_interface_name(name), "invalid network interface name");
+        }
+        if self.interface_mode == InterfaceMode::Selected {
+            ensure!(
+                !self.interfaces.is_empty(),
+                "select at least one network interface"
+            );
         }
         Ok(())
     }
@@ -117,7 +154,7 @@ impl Config {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Host {
     pub fingerprint: String,
@@ -135,6 +172,7 @@ pub enum Control {
     Toggle,
     PairStart,
     PairStop,
+    ImportSystemHosts,
     Revoke { fingerprint: String },
     Logs,
     Stop,
@@ -150,6 +188,7 @@ mod tests {
         assert!(c.mdns_enabled);
         assert!(!c.private_pts);
         assert!(!c.allow_adb_root);
+        assert_eq!(c.interface_mode, InterfaceMode::Auto);
         assert!(serde_json::from_str::<Config>(r#"{"enabled":true}"#).is_err());
     }
     #[test]
@@ -217,5 +256,36 @@ mod tests {
         }
         c.interfaces = (0..=MAX_INTERFACES).map(|i| format!("eth{i}")).collect();
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn interface_modes_normalize_and_validate() {
+        // Upstream config: list without mode means explicit selection.
+        let mut legacy: Config = serde_json::from_str(
+            r#"{"enabled":true,"port_mode":"random","fixed_port":5555,"allow_adb_root":false,"interfaces":["wlan0","tailscale0"]}"#,
+        )
+        .unwrap();
+        assert!(legacy.validate().is_ok());
+        legacy.normalize();
+        assert_eq!(legacy.interface_mode, InterfaceMode::Selected);
+        assert_eq!(legacy.interfaces, vec!["tailscale0", "wlan0"]);
+
+        let mut all = Config {
+            interface_mode: InterfaceMode::All,
+            interfaces: vec!["wlan0".into()],
+            ..Config::default()
+        };
+        all.normalize();
+        assert!(all.interfaces.is_empty());
+        assert!(all.endpoints_changed(&Config::default()));
+
+        let empty_selected = Config {
+            interface_mode: InterfaceMode::Selected,
+            ..Config::default()
+        };
+        assert!(empty_selected.validate().is_err());
+
+        let saved = serde_json::to_string(&all).unwrap();
+        assert_eq!(serde_json::from_str::<Config>(&saved).unwrap(), all);
     }
 }

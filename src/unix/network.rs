@@ -1,4 +1,4 @@
-use crate::config::valid_interface_name;
+use crate::config::{Config, InterfaceMode, valid_interface_name};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, SockAddr, SockFilter, Socket, Type};
@@ -25,6 +25,17 @@ pub struct InterfaceInfo {
     pub addresses: Vec<Ipv4Addr>,
     pub wifi: bool,
     pub lan: bool,
+    /// Covered by `InterfaceMode::Auto`.
+    pub auto: bool,
+    /// Covered by the current configuration.
+    pub selected: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Class {
+    wifi: bool,
+    lan: bool,
+    auto: bool,
 }
 
 impl Endpoint {
@@ -59,6 +70,10 @@ pub fn is_wifi(name: &str, wireless: bool, ethernet: bool) -> bool {
                 .any(|p| numbered(name, p)))
 }
 
+pub fn is_tailscale(name: &str) -> bool {
+    name.starts_with("tailscale")
+}
+
 pub fn is_lan(name: &str, wireless: bool, physical: bool, ethernet: bool) -> bool {
     is_wifi(name, wireless, ethernet)
         || (!auto_excluded(name)
@@ -67,9 +82,13 @@ pub fn is_lan(name: &str, wireless: bool, physical: bool, ethernet: bool) -> boo
             && (name.starts_with("eth") || name.starts_with("en")))
 }
 
-fn classify(name: &str) -> (bool, bool) {
+fn classify(name: &str) -> Class {
     if !valid_interface_name(name) {
-        return (false, false);
+        return Class {
+            wifi: false,
+            lan: false,
+            auto: false,
+        };
     }
     let path = Path::new("/sys/class/net").join(name);
     let wireless = path.join("wireless").exists() || path.join("phy80211").exists();
@@ -78,17 +97,19 @@ fn classify(name: &str) -> (bool, bool) {
         .unwrap_or_default()
         .trim()
         == "1";
-    (
-        is_wifi(name, wireless, ethernet),
-        is_lan(name, wireless, physical, ethernet),
-    )
+    let lan = is_lan(name, wireless, physical, ethernet);
+    Class {
+        wifi: is_wifi(name, wireless, ethernet),
+        lan,
+        auto: lan || is_tailscale(name),
+    }
 }
 
 pub fn is_lan_interface(name: &str) -> bool {
-    classify(name).1
+    classify(name).lan
 }
 
-fn enumerate_ipv4(test: bool) -> Result<Vec<(Endpoint, bool, bool)>> {
+fn enumerate_ipv4(test: bool) -> Result<Vec<(Endpoint, Class)>> {
     if test {
         return Ok(vec![(
             Endpoint {
@@ -97,8 +118,11 @@ fn enumerate_ipv4(test: bool) -> Result<Vec<(Endpoint, bool, bool)>> {
                 address: Ipv4Addr::LOCALHOST,
                 port: 0,
             },
-            true,
-            true,
+            Class {
+                wifi: true,
+                lan: true,
+                auto: true,
+            },
         )]);
     }
     let mut first = std::ptr::null_mut();
@@ -141,7 +165,7 @@ fn enumerate_ipv4(test: bool) -> Result<Vec<(Endpoint, bool, bool)>> {
         }
         let index = unsafe { libc::if_nametoindex(entry.ifa_name) };
         if index != 0 {
-            let (wifi, lan) = classify(&name);
+            let class = classify(&name);
             result.push((
                 Endpoint {
                     interface: name,
@@ -149,28 +173,31 @@ fn enumerate_ipv4(test: bool) -> Result<Vec<(Endpoint, bool, bool)>> {
                     address,
                     port: 0,
                 },
-                wifi,
-                lan,
+                class,
             ));
         }
     }
     Ok(result)
 }
 
+fn covered(name: &str, class: Class, mode: InterfaceMode, selected: &[String]) -> bool {
+    match mode {
+        InterfaceMode::Auto => class.auto,
+        // enumerate_ipv4 already drops loopback outside test mode.
+        InterfaceMode::All => true,
+        InterfaceMode::Selected => selected.iter().any(|s| s == name),
+    }
+}
+
 fn select_endpoints(
-    candidates: Vec<(Endpoint, bool, bool)>,
+    candidates: Vec<(Endpoint, Class)>,
+    mode: InterfaceMode,
     selected: &[String],
 ) -> Result<Vec<Endpoint>> {
     let mut result: Vec<Endpoint> = candidates
         .into_iter()
-        .filter(|(ep, wifi, _)| {
-            if selected.is_empty() {
-                *wifi
-            } else {
-                selected.iter().any(|name| name == &ep.interface)
-            }
-        })
-        .map(|(ep, _, _)| ep)
+        .filter(|(ep, class)| covered(&ep.interface, *class, mode, selected))
+        .map(|(ep, _)| ep)
         .collect();
     result.sort();
     result.dedup();
@@ -178,16 +205,20 @@ fn select_endpoints(
     Ok(result)
 }
 
-pub fn interfaces(test: bool) -> Result<Vec<InterfaceInfo>> {
+pub fn interfaces(config: &Config, test: bool) -> Result<Vec<InterfaceInfo>> {
+    let mode = config.effective_interface_mode();
     let mut grouped: BTreeMap<String, InterfaceInfo> = BTreeMap::new();
-    for (ep, wifi, lan) in enumerate_ipv4(test)? {
+    for (ep, class) in enumerate_ipv4(test)? {
+        let selected = covered(&ep.interface, class, mode, &config.interfaces);
         let entry = grouped
             .entry(ep.interface.clone())
             .or_insert_with(|| InterfaceInfo {
                 name: ep.interface,
                 addresses: vec![],
-                wifi,
-                lan,
+                wifi: class.wifi,
+                lan: class.lan,
+                auto: class.auto,
+                selected,
             });
         entry.addresses.push(ep.address);
     }
@@ -199,12 +230,26 @@ pub fn interfaces(test: bool) -> Result<Vec<InterfaceInfo>> {
             info
         })
         .collect();
-    result.sort_by(|a, b| (!a.wifi, !a.lan, &a.name).cmp(&(!b.wifi, !b.lan, &b.name)));
+    result.sort_by(|a, b| {
+        (!a.wifi, !a.lan, !a.auto, &a.name).cmp(&(!b.wifi, !b.lan, !b.auto, &b.name))
+    });
     Ok(result)
 }
 
-pub fn discover(selected: &[String], test: bool) -> Result<Vec<Endpoint>> {
-    select_endpoints(enumerate_ipv4(test)?, selected)
+pub fn discover(config: &Config, test: bool) -> Result<Vec<Endpoint>> {
+    select_endpoints(
+        enumerate_ipv4(test)?,
+        config.effective_interface_mode(),
+        &config.interfaces,
+    )
+}
+
+pub fn waiting_reason(config: &Config) -> &'static str {
+    match config.effective_interface_mode() {
+        InterfaceMode::Auto => "Waiting for Wi-Fi, Ethernet or Tailscale",
+        InterfaceMode::All => "Waiting for a network interface",
+        InterfaceMode::Selected => "Waiting for selected network interfaces",
+    }
 }
 
 pub(super) fn restrict_ingress(socket: &Socket, index: u32) -> Result<()> {
@@ -351,69 +396,43 @@ mod tests {
     }
 
     #[test]
-    fn interface_selection_defaults_to_wifi_and_supports_explicit_binding() {
+    fn interface_modes_select_expected_endpoints() {
+        let ep = |name: &str, index, last| Endpoint {
+            interface: name.into(),
+            index,
+            address: Ipv4Addr::new(10, 0, 0, last),
+            port: 0,
+        };
+        let class = |wifi, lan, auto| Class { wifi, lan, auto };
         let candidates = vec![
-            (
-                Endpoint {
-                    interface: "wlan0".into(),
-                    index: 2,
-                    address: Ipv4Addr::new(192, 168, 1, 2),
-                    port: 0,
-                },
-                true,
-                true,
-            ),
-            (
-                Endpoint {
-                    interface: "eth0".into(),
-                    index: 3,
-                    address: Ipv4Addr::new(192, 168, 2, 2),
-                    port: 0,
-                },
-                false,
-                true,
-            ),
-            (
-                Endpoint {
-                    interface: "tun0".into(),
-                    index: 4,
-                    address: Ipv4Addr::new(100, 64, 0, 2),
-                    port: 0,
-                },
-                false,
-                false,
-            ),
-            (
-                Endpoint {
-                    interface: "rmnet_data0".into(),
-                    index: 5,
-                    address: Ipv4Addr::new(10, 0, 0, 2),
-                    port: 0,
-                },
-                false,
-                false,
-            ),
+            (ep("wlan0", 2, 2), class(true, true, true)),
+            (ep("eth0", 3, 3), class(false, true, true)),
+            (ep("tailscale0", 4, 4), class(false, false, true)),
+            (ep("tun0", 5, 5), class(false, false, false)),
+            (ep("rmnet_data0", 6, 6), class(false, false, false)),
         ];
+        let names = |eps: Vec<Endpoint>| eps.into_iter().map(|e| e.interface).collect::<Vec<_>>();
 
-        let default_eps = select_endpoints(candidates.clone(), &[]).unwrap();
-        assert_eq!(default_eps.len(), 1);
-        assert_eq!(default_eps[0].interface, "wlan0");
+        let auto = select_endpoints(candidates.clone(), InterfaceMode::Auto, &[]).unwrap();
+        assert_eq!(names(auto), vec!["eth0", "tailscale0", "wlan0"]);
+
+        let all = select_endpoints(candidates.clone(), InterfaceMode::All, &[]).unwrap();
+        assert_eq!(all.len(), 5);
 
         let custom = select_endpoints(
             candidates.clone(),
+            InterfaceMode::Selected,
             &["tun0".into(), "rmnet_data0".into(), "missing0".into()],
         )
         .unwrap();
-        assert_eq!(
-            custom
-                .iter()
-                .map(|ep| ep.interface.as_str())
-                .collect::<Vec<_>>(),
-            vec!["rmnet_data0", "tun0"]
-        );
+        assert_eq!(names(custom), vec!["rmnet_data0", "tun0"]);
 
-        let missing_only = select_endpoints(candidates, &["wg0".into()]).unwrap();
+        let missing_only =
+            select_endpoints(candidates, InterfaceMode::Selected, &["wg0".into()]).unwrap();
         assert!(missing_only.is_empty());
+
+        assert!(is_tailscale("tailscale0"));
+        assert!(!is_tailscale("tun0"));
     }
 
     #[test]
@@ -430,17 +449,23 @@ mod tests {
     }
     #[test]
     fn random_port_and_fixed_collision() {
-        let addresses = discover(&[], true).unwrap();
+        let addresses = discover(&Config::default(), true).unwrap();
         let (ep, _fds) = listeners(&addresses, 0, true).unwrap();
         assert_ne!(ep[0].port, 0);
         assert!(listeners(&addresses, ep[0].port, true).is_err());
         assert!(_fds[0].local_addr().unwrap().is_ipv4());
-        assert!(discover(&["wlan0".into()], true).unwrap().is_empty());
-        assert_eq!(discover(&["lo".into()], true).unwrap().len(), 1);
-        let listed = interfaces(true).unwrap();
+        let selected = |names: &[&str]| Config {
+            interface_mode: InterfaceMode::Selected,
+            interfaces: names.iter().map(|n| n.to_string()).collect(),
+            ..Config::default()
+        };
+        assert!(discover(&selected(&["wlan0"]), true).unwrap().is_empty());
+        assert_eq!(discover(&selected(&["lo"]), true).unwrap().len(), 1);
+        let listed = interfaces(&Config::default(), true).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "lo");
-        assert!(listed[0].wifi);
+        assert!(listed[0].wifi && listed[0].auto && listed[0].selected);
+        assert!(!interfaces(&selected(&["wlan0"]), true).unwrap()[0].selected);
     }
 
     #[test]

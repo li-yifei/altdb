@@ -848,6 +848,25 @@ label.setting-row {
   font-weight: 500;
 }
 
+.interfaces-head-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.interface-add {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.interface-add .interface-name {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+  text-align: left;
+  font-weight: 500;
+}
+
 .interfaces-list {
   display: flex;
   flex-direction: column;

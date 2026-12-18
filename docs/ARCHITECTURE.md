@@ -69,7 +69,7 @@ TCP 与 vsock 共用原生调试检查：USB / 无线调试开启，或系统 ad
 
 ADB 连接启用 TCP keepalive（空闲 30 秒后探测、间隔 10 秒、三次未响应）及 60 秒 TCP_USER_TIMEOUT，清理网络突然中断或电脑离线后遗留的连接；正常空闲连接由 TCP 自动应答，不因没有 ADB 命令而断开。网络主循环统一回收退出的连接线程并通知管理进程清理计数和会话，覆盖认证回执失败等提前返回路径。
 
-接口由 getifaddrs 和 sysfs 类型、无线/物理设备信息枚举；只接受 IPv4。`Config.interfaces` 为空时默认自动匹配 Wi-Fi 接口（无线/热点）；配置具体网卡名后按所选网卡匹配（允许以太网、VPN、蜂窝等已启用 IPv4 的接口），并在状态接口返回当前设备可用的 IPv4 网卡列表。TCP 始终按匹配接口逐个绑定具体 IPv4 地址、设置 `SO_BINDTODEVICE` 并附加 `ifindex` ingress 过滤。所有接口在同一启动周期使用相同通信端口，mDNS 仅发布 A 地址记录。新建监听失败时全部回滚。
+接口由 getifaddrs 和 sysfs 类型、无线/物理设备信息枚举；只接受 IPv4。`Config.interface_mode` 取 `auto` / `all` / `selected`：`auto` 匹配 Wi-Fi、热点、物理以太网和 `tailscale*`；`all` 匹配全部非回环 IPv4 接口；`selected` 只匹配 `Config.interfaces` 中的名称（可预先填写尚不存在的网卡，全部缺失时进入 waiting_network）。缺少 `interface_mode` 但列表非空的旧配置按 `selected` 处理。状态接口返回当前 IPv4 网卡列表，并标注 `auto`（自动模式覆盖）与 `selected`（当前配置覆盖）。TCP 始终按匹配接口逐个绑定具体 IPv4 地址、设置 `SO_BINDTODEVICE` 并附加 `ifindex` ingress 过滤。所有接口在同一启动周期使用相同通信端口，mDNS 仅发布 A 地址记录。新建监听失败时全部回滚。
 
 mDNS 监听仅在已绑定的局域网接口（Wi-Fi 与物理以太网）上绑定 IPv4 UDP 5353，跳过不支持或加入组播失败的接口而不阻断 TCP 服务启动；发布 `_adb-tls-connect._tcp` / `_adb-tls-pairing._tcp`、SRV、TXT、A，名称为持久 GUID。支持有界 DNS 压缩指针解析、周期公告、查询回应和 TTL 0 撤销。跨厂商 mDNS / 多网卡和电脑自动连接仍需实机互操作验收。
 

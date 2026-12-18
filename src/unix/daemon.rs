@@ -121,7 +121,7 @@ impl Daemon {
                 "endpoints": window.endpoints.iter().map(Endpoint::display).collect::<Vec<_>>(),
             })
         });
-        let interfaces = network::interfaces(self.test).unwrap_or_default();
+        let interfaces = network::interfaces(&self.store.config, self.test).unwrap_or_default();
         json!({
             "version": env!("CARGO_PKG_VERSION"),
             "state": self.state,
@@ -307,6 +307,24 @@ impl Daemon {
             Control::PairStop => {
                 self.pair_stop();
                 self.log("Pairing window closed");
+            }
+            Control::ImportSystemHosts => {
+                // Explicit only: importing on every status poll would silently
+                // undo a revoke for any key the system adbd still trusts.
+                let imported = self.store.import_system_hosts()?;
+                if imported > 0 && self.worker.is_some() {
+                    self.send(
+                        &Message::Hosts {
+                            hosts: self.store.hosts.clone(),
+                        },
+                        &[],
+                    )?;
+                }
+                self.log(if imported > 0 {
+                    "Imported system ADB authorizations"
+                } else {
+                    "No new system ADB authorizations"
+                });
             }
             Control::Configure { config } => {
                 let previous = self.store.config.clone();
@@ -751,14 +769,9 @@ pub fn run(path: &Path, test: bool) -> Result<()> {
                         && Instant::now() >= d.retry_at
                     {
                         network_check = Instant::now();
-                        match network::discover(&d.store.config.interfaces, test) {
+                        match network::discover(&d.store.config, test) {
                             Ok(addresses) if addresses.is_empty() => {
-                                let reason = if d.store.config.interfaces.is_empty() {
-                                    "Waiting for Wi-Fi"
-                                } else {
-                                    "Waiting for selected network interfaces"
-                                };
-                                d.stop("waiting_network", reason)
+                                d.stop("waiting_network", network::waiting_reason(&d.store.config))
                             }
                             Ok(addresses) => {
                                 let changed = d.bundle.as_ref().is_none_or(|b| {

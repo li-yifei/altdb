@@ -6,7 +6,7 @@ use anyhow::{Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     os::unix::{
         fs::{OpenOptionsExt, PermissionsExt},
         io::AsRawFd,
@@ -95,6 +95,61 @@ fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
         "state file exceeds limit"
     );
     Ok(serde_json::from_reader(file)?)
+}
+
+/// Files the system adbd consults for USB/TLS authorization.
+const SYSTEM_ADB_KEYS: [&str; 2] = ["/data/misc/adb/adb_keys", "/adb_keys"];
+const MAX_ADB_KEYS_BYTES: u64 = 1024 * 1024;
+
+fn read_adb_keys(path: &Path) -> Result<Option<String>> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(
+        file.metadata()?.len() <= MAX_ADB_KEYS_BYTES,
+        "ADB key file exceeds limit"
+    );
+    let mut text = String::new();
+    file.take(MAX_ADB_KEYS_BYTES).read_to_string(&mut text)?;
+    Ok(Some(text))
+}
+
+/// Adds every valid, not yet known key line in `text`; returns how many.
+fn merge_adb_keys(hosts: &mut Vec<Host>, text: &str) -> usize {
+    let mut imported = 0;
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let Ok((fingerprint, name)) = crypto::host_key(line) else {
+            continue;
+        };
+        if hosts.iter().any(|h| h.fingerprint == fingerprint) {
+            continue;
+        }
+        if hosts.len() >= MAX_HOSTS {
+            break;
+        }
+        hosts.push(Host {
+            fingerprint,
+            public_key: line.split_whitespace().next().unwrap_or_default().into(),
+            name,
+            paired_at: super::now(),
+            last_connected: None,
+        });
+        imported += 1;
+    }
+    imported
 }
 
 impl Store {
@@ -187,6 +242,23 @@ impl Store {
         Ok(fp)
     }
 
+    /// Trusts keys the system adbd already trusts. Runs only on request so a
+    /// revoked host is not re-imported behind the user's back.
+    pub fn import_system_hosts(&mut self) -> Result<usize> {
+        let mut hosts = self.hosts.clone();
+        let mut imported = 0;
+        for path in SYSTEM_ADB_KEYS {
+            if let Some(text) = read_adb_keys(Path::new(path))? {
+                imported += merge_adb_keys(&mut hosts, &text);
+            }
+        }
+        if imported > 0 {
+            atomic(&self.path.join("hosts.json"), &hosts)?;
+            self.hosts = hosts;
+        }
+        Ok(imported)
+    }
+
     pub fn revoke(&mut self, fp: &str) -> Result<()> {
         let hosts: Vec<_> = self
             .hosts
@@ -266,5 +338,41 @@ mod tests {
         );
         drop(s);
         assert_eq!(Store::open(d.path()).unwrap().identity.guid, guid);
+    }
+    #[test]
+    fn adb_keys_merge_skips_known_invalid_and_overflow() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let key = |fill: u8| {
+            let mut raw = vec![0u8; 524];
+            raw[0] = 64;
+            raw[8..264].fill(fill);
+            raw[520..524].copy_from_slice(&65537u32.to_le_bytes());
+            STANDARD.encode(raw)
+        };
+        let (a, b) = (key(0xff), key(0xfd));
+        let text = format!("{a} alice@laptop\n\nnot-a-key\n{b} bob@desk\n{a} dup\n");
+        let mut hosts = vec![];
+        assert_eq!(merge_adb_keys(&mut hosts, &text), 2);
+        assert_eq!(hosts[0].public_key, a);
+        assert_eq!(hosts[1].name, "bob@desk");
+        assert_eq!(merge_adb_keys(&mut hosts, &text), 0);
+
+        let mut full: Vec<Host> = (0..MAX_HOSTS)
+            .map(|i| Host {
+                fingerprint: format!("fp{i}"),
+                public_key: String::new(),
+                name: String::new(),
+                paired_at: 0,
+                last_connected: None,
+            })
+            .collect();
+        assert_eq!(merge_adb_keys(&mut full, &text), 0);
+        assert_eq!(full.len(), MAX_HOSTS);
+
+        let d = tempfile::tempdir().unwrap();
+        assert!(read_adb_keys(&d.path().join("missing")).unwrap().is_none());
+        fs::write(d.path().join("keys"), &text).unwrap();
+        std::os::unix::fs::symlink(d.path().join("keys"), d.path().join("link")).unwrap();
+        assert!(read_adb_keys(&d.path().join("link")).is_err());
     }
 }

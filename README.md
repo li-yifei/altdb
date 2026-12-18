@@ -2,14 +2,14 @@
 
 A standalone, TLS-only ADB daemon for KernelSU over local-network TCP or guest-to-host `vsock`.
 
-Connect with the standard `adb` client and manage pairing, ports, interfaces, and permissions from the KernelSU WebUI. System `adbd` and its existing keys are left untouched.
+Connect with the standard `adb` client and manage pairing, ports, interfaces, and permissions from the KernelSU WebUI. System `adbd` and its existing keys are left untouched; keys it already trusts can be copied into altdb on request with **Import system keys** (or `altdb ctl import-system-hosts`).
 
 ## Highlights
 
 - **TLS 1.3 only**: TCP connections use 6-digit SPAKE2 pairing and per-host key authorization with no plaintext fallback. `vsock` authenticates the VM host (CID 2) directly via TLS without pairing.
 - **Privilege separation**: Network parsing runs in an unprivileged `altdb_net` worker (UID 2000, root escalation blocked via KernelSU), while each ADB service runs in its own isolated child process.
 - **Everyday ADB support**: Interactive and non-interactive shell, `push`/`pull` file sync, app install/uninstall, `logcat`, `reboot`, and `forward`/`reverse` port forwarding.
-- **Flexible networking**: Auto-binds active Wi-Fi IPv4 interfaces with mDNS discovery by default, or bind specific interfaces (Ethernet, VPN, cellular) with per-interface socket binding and ingress filtering.
+- **Flexible networking**: Auto-binds active Wi-Fi, hotspot, wired Ethernet and Tailscale IPv4 interfaces by default, binds every interface in `All` mode, or binds only named interfaces (VPN, cellular, or ones not up yet) with per-interface socket binding and ingress filtering.
 - **Clean lifecycle**: Starts early during `post-fs-data`, yields automatically whenever system debugging is enabled, supports KernelSU hot install, and preserves active sessions across framework-only soft restarts.
 - **Built-in WebUI**: Live status, one-tap copy commands, pairing code display, settings, host management, and diagnostics in English and Simplified Chinese.
 
@@ -49,7 +49,7 @@ All options are configured from the module WebUI:
 | **Transport backend** | `TCP` | Choose between `TCP` and `vsock`. Switching disconnects sessions and closes pairing; TCP settings are saved while hidden in `vsock` mode. |
 | **Connection port** *(TCP)* | `Random` | Use a random port or a fixed port (`1024–65535`). Port conflicts are reported as an error. `vsock` always listens on port `5555`. |
 | **mDNS discovery** *(TCP)* | `On` | Advertises connection and pairing services on bound LAN interfaces (`Wi-Fi` / Ethernet). Interfaces that reject multicast are skipped without blocking startup. |
-| **Network interfaces** *(TCP)* | `Auto (Wi-Fi)` | Automatically binds active Wi-Fi IPv4 interfaces when none are selected, or binds only selected interfaces (Ethernet, VPN, cellular, etc.) with per-interface socket binding and ingress filtering. |
+| **Network interfaces** *(TCP)* | `Auto` | `Auto` binds Wi-Fi, hotspot, wired Ethernet and `tailscale*`; `All` binds every non-loopback IPv4 interface; `Selected` binds only the listed names, which may be typed in before the interface exists and are waited for. Per-interface socket binding and ingress filtering apply in every mode. |
 | **Allow adb root** | `Off` | Permits `adb root` / `adb unroot` to switch permissions for *new* services across connections without dropping TLS sessions or changing running services. Toggling this setting disconnects existing sessions; a service restart resets to `shell`. |
 | **Private PTY** | `Off` | Allocates new terminal PTYs in a separate `devpts` instance while keeping the shell in its original mount namespace. Programs that reopen their terminal should use existing FDs or `/dev/tty` rather than the path returned by `tty`. |
 | **Paired computers** *(TCP)* | — | Revoking a host immediately disconnects it; it must pair again to reconnect. |

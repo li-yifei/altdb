@@ -301,20 +301,51 @@
                   <div class="interfaces-head-left">
                     <strong data-i18n="interfaces">Network interfaces</strong>
                     <span id="interfaces-mode" class="pill" data-i18n="interfaces_auto"
-                      >Auto (Wi-Fi)</span
+                      >Auto (Wi-Fi, LAN, Tailscale)</span
                     >
                   </div>
-                  <button
-                    id="interfaces-reset"
-                    class="btn-ghost"
-                    type="button"
-                    data-i18n="interfaces_reset"
-                    hidden
-                  >
-                    Auto
-                  </button>
+                  <div class="interfaces-head-actions">
+                    <button
+                      id="interfaces-reset"
+                      class="btn-ghost"
+                      type="button"
+                      data-i18n="interfaces_reset"
+                      hidden
+                    >
+                      Auto
+                    </button>
+                    <button
+                      id="interfaces-all"
+                      class="btn-ghost"
+                      type="button"
+                      data-i18n="interfaces_all"
+                    >
+                      All
+                    </button>
+                  </div>
                 </div>
                 <div id="interfaces" class="interfaces-list"></div>
+                <div class="interface-add">
+                  <input
+                    id="interface-name"
+                    class="port-input interface-name"
+                    type="text"
+                    maxlength="15"
+                    autocapitalize="off"
+                    autocomplete="off"
+                    spellcheck="false"
+                    data-i18n-placeholder="interface_add_placeholder"
+                    placeholder="Interface name, e.g. tailscale0"
+                  />
+                  <button
+                    id="add-interface"
+                    class="btn-ghost"
+                    type="button"
+                    data-i18n="interface_add"
+                  >
+                    Add
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -345,6 +376,14 @@
       <section class="card" id="hosts-card">
         <div class="card-header">
           <h2 data-i18n="hosts">Paired computers</h2>
+          <button
+            id="import-system-hosts"
+            class="btn-ghost"
+            type="button"
+            data-i18n="import_system_hosts"
+          >
+            Import system keys
+          </button>
         </div>
         <div id="hosts" class="hosts-list">
           <p class="muted" data-i18n="no_hosts">No paired computers</p>

@@ -18,7 +18,7 @@ fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "--help" {
         println!(
-            "altdb {}\n  daemon\n  ctl <status|logs|pair-start|pair-stop|toggle|stop>\n  ctl --request <base64url-json>\n  doctor",
+            "altdb {}\n  daemon\n  ctl <status|logs|pair-start|pair-stop|import-system-hosts|toggle|stop>\n  ctl --request <base64url-json>\n  doctor",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
@@ -97,6 +97,7 @@ fn run() -> Result<()> {
                     "logs" => Control::Logs,
                     "pair-start" => Control::PairStart,
                     "pair-stop" => Control::PairStop,
+                    "import-system-hosts" => Control::ImportSystemHosts,
                     "toggle" => Control::Toggle,
                     "stop" => Control::Stop,
                     _ => bail!("unsupported control operation"),
