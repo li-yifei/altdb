@@ -83,6 +83,8 @@ let current: Status | undefined;
 let initialized = false;
 let busy = false;
 let polling = false;
+// Invalidate any in-flight poll when an action starts, even if the action finishes first.
+let actionVersion = 0;
 let unavailable = false;
 let logsAutoLoaded = false;
 
@@ -786,6 +788,7 @@ async function action(
 ) {
   if (busy) return;
   busy = true;
+  actionVersion++;
   updateFormState();
   get<HTMLInputElement>('enabled').disabled = true;
   get<HTMLButtonElement>('pair-toggle').disabled = true;
@@ -1011,8 +1014,10 @@ get('copy-logs').addEventListener('click', () => {
 async function refresh() {
   if (busy || polling || document.hidden) return;
   polling = true;
+  const version = actionVersion;
   try {
     const status = await rpc<Status>({ op: 'status' });
+    if (version !== actionVersion) return;
     const recovered = unavailable;
     unavailable = false;
     if (recovered) clearError();
@@ -1022,6 +1027,7 @@ async function refresh() {
       void fetchLogs(true);
     }
   } catch (error) {
+    if (version !== actionVersion) return;
     unavailable = true;
     if (current) render(current);
     else {
